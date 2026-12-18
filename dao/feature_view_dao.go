@@ -208,8 +208,21 @@ func buildHandledFields(sequenceConfig api.FeatureViewSeqConfig) map[string]bool
 }
 
 func makeSequenceFeatures4FeatureDB(sequencesInfos []*sequenceInfo, seqConfig *api.SeqConfig, sequenceConfig api.FeatureViewSeqConfig, currTime int64) map[string]interface{} {
-	//produce seqeunce feature correspond to easyrec processor
 	handledFields := buildHandledFields(sequenceConfig)
+	if len(sequencesInfos) == 0 {
+		// Keep the same output keys for empty and non-empty sequences.
+		for _, field := range seqConfig.OnlineBehaviorTableFields {
+			handledFields[field] = true
+		}
+		properties := make(map[string]interface{}, len(handledFields)+1)
+		properties[seqConfig.OnlineSeqName] = ""
+		for field := range handledFields {
+			if field != "" {
+				properties[seqConfig.OnlineSeqName+"__"+field] = ""
+			}
+		}
+		return properties
+	}
 	sequencesValueMap := make(map[string][]string)
 
 	for _, seq := range sequencesInfos {
