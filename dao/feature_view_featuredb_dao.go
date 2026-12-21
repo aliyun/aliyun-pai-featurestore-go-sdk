@@ -652,7 +652,7 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 
 	errChan := make(chan error, len(keys)*len(onlineConfig))
 
-	fetchDataFunc := func(seqEvent string, seqLen int, key interface{}, selectBehaviorFieldsSet map[string]struct{}) []*sequenceInfo {
+	fetchDataFunc := func(seqEvent string, seqLen int, key interface{}, selectBehaviorFieldsSet map[string]struct{}) ([]*sequenceInfo, error) {
 		sequences := []*sequenceInfo{}
 
 		events := strings.Split(seqEvent, "|")
@@ -672,8 +672,7 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 		url := fmt.Sprintf("%s/api/v1/tables/%s/%s/%s/batch_get_kkv", d.featureDBClient.GetCurrentAddress(false), d.database, d.schema, d.table)
 		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 		if err != nil {
-			errChan <- err
-			return nil
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", d.featureDBClient.Token)
@@ -682,14 +681,12 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 		response, err := d.featureDBClient.Client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				errChan <- ctx.Err()
-				return nil
+				return nil, ctx.Err()
 			}
 			url = fmt.Sprintf("%s/api/v1/tables/%s/%s/%s/batch_get_kkv", d.featureDBClient.GetCurrentAddress(true), d.database, d.schema, d.table)
 			req, err = http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 			if err != nil {
-				errChan <- err
-				return nil
+				return nil, err
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", d.featureDBClient.Token)
@@ -697,25 +694,13 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 			response, err = d.featureDBClient.Client.Do(req)
 
 			if err != nil {
-				errChan <- err
-				return nil
+				return nil, err
 			}
 		}
 		defer response.Body.Close()
 
 		if response.StatusCode != http.StatusOK {
-			bodyBytes, err := io.ReadAll(response.Body)
-			if err != nil {
-				errChan <- err
-				return nil
-			}
-			var bodyMap map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
-				if msg, found := bodyMap["message"]; found {
-					log.Printf("StatusCode: %d, Response message: %s\n", response.StatusCode, msg)
-				}
-			}
-			return nil
+			return nil, featureDBResponseError(response, "batch_get_kkv")
 		}
 
 		reader := bufio.NewReader(response.Body)
@@ -726,19 +711,13 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 				break
 			}
 			if err != nil {
-				if ctx.Err() != nil {
-					errChan <- ctx.Err()
-				} else {
-					errChan <- err
-				}
-				return nil
+				return nil, err
 			}
 			if len(buf) == 0 {
 				continue
 			}
 			if len(buf) < flatbuffers.SizeUOffsetT {
-				errChan <- fmt.Errorf("FeatureDB invalid block size: %d", len(buf))
-				return nil
+				return nil, fmt.Errorf("FeatureDB invalid block size: %d", len(buf))
 			}
 
 			kkvRecordBlock := fdbserverfb.GetRootAsKKVRecordBlock(buf, 0)
@@ -792,11 +771,14 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 					}
 				}
 				dataBytes := kkv.ValueBytes()
-				if len(dataBytes) < 2 {
+				if len(dataBytes) == 0 {
 					if !withValue {
 						sequences = append(sequences, seq)
 					}
 					continue
+				}
+				if len(dataBytes) < 2 {
+					return nil, io.ErrUnexpectedEOF
 				}
 				dataCursor := utils.NewByteCursor(dataBytes)
 				// 读取版本号
@@ -839,25 +821,23 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 							SkipBaseTypeBytes(dataCursor, d.fieldTypeMap[field])
 						}
 					}
-					return properties, nil
+					return properties, dataCursor.Err
 				}
 
 				if protocalVersion == FeatureDB_Protocal_Version_F && ifNullFlagVersion == FeatureDB_IfNull_Flag_Version_1 {
 					readResult, err := readFeatureDBFunc_F_1()
 					if err != nil {
-						errChan <- err
-						return nil
+						return nil, err
 					}
 					seq.onlineBehaviourTableFieldsMap = readResult
 				} else {
-					errChan <- fmt.Errorf("unsupported protocal version: %d, ifNullFlagVersion: %d", protocalVersion, ifNullFlagVersion)
-					continue
+					return nil, fmt.Errorf("unsupported protocol version: %d, ifNullFlagVersion: %d", protocalVersion, ifNullFlagVersion)
 				}
 				sequences = append(sequences, seq)
 			}
 		}
 
-		return sequences
+		return sequences, nil
 	}
 
 	results := make([]map[string]interface{}, 0, len(keys))
@@ -887,7 +867,11 @@ func (d *FeatureViewFeatureDBDao) GetUserSequenceFeatureWithContext(ctx context.
 					// FeatureDB has processed the integration of online sequence features and offline sequence features
 					// Here we put the results into onlineSequences
 
-					onlineSequences := fetchDataFunc(seqEvent, maxLen, key, seqConfigsBehaviorFields)
+					onlineSequences, err := fetchDataFunc(seqEvent, maxLen, key, seqConfigsBehaviorFields)
+					if err != nil {
+						errChan <- err
+						return
+					}
 
 					for _, seqConfig := range seqConfigs {
 						// Choose aggregation function based on DlrmHSTU mode
@@ -1040,9 +1024,9 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 		}
 	}
 
-	errChan := make(chan error, len(keys)*len(onlineConfig))
+	errChan := make(chan error, len(seqConfigsMap))
 
-	fetchDataFunc := func(seqEvent string, seqLen int, keys []interface{}, selectBehaviorFieldsSet map[string]struct{}) []*sequenceInfo {
+	fetchDataFunc := func(seqEvent string, seqLen int, keys []interface{}, selectBehaviorFieldsSet map[string]struct{}) ([]*sequenceInfo, error) {
 		sequences := []*sequenceInfo{}
 
 		events := strings.Split(seqEvent, "|")
@@ -1064,8 +1048,7 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 		url := fmt.Sprintf("%s/api/v1/tables/%s/%s/%s/batch_get_kkv", d.featureDBClient.GetCurrentAddress(false), d.database, d.schema, d.table)
 		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 		if err != nil {
-			errChan <- err
-			return nil
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", d.featureDBClient.Token)
@@ -1074,14 +1057,12 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 		response, err := d.featureDBClient.Client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				errChan <- ctx.Err()
-				return nil
+				return nil, ctx.Err()
 			}
 			url = fmt.Sprintf("%s/api/v1/tables/%s/%s/%s/batch_get_kkv", d.featureDBClient.GetCurrentAddress(true), d.database, d.schema, d.table)
 			req, err = http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 			if err != nil {
-				errChan <- err
-				return nil
+				return nil, err
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", d.featureDBClient.Token)
@@ -1089,25 +1070,13 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 			response, err = d.featureDBClient.Client.Do(req)
 
 			if err != nil {
-				errChan <- err
-				return nil
+				return nil, err
 			}
 		}
 		defer response.Body.Close() // 确保关闭response.Body
 		// 检查状态码
 		if response.StatusCode != http.StatusOK {
-			bodyBytes, err := io.ReadAll(response.Body)
-			if err != nil {
-				errChan <- err
-				return nil
-			}
-			var bodyMap map[string]interface{}
-			if err := json.Unmarshal(bodyBytes, &bodyMap); err == nil {
-				if msg, found := bodyMap["message"]; found {
-					log.Printf("StatusCode: %d, Response message: %s\n", response.StatusCode, msg)
-				}
-			}
-			return nil
+			return nil, featureDBResponseError(response, "batch_get_kkv")
 		}
 
 		reader := bufio.NewReader(response.Body)
@@ -1118,19 +1087,13 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 				break // End of stream
 			}
 			if err != nil {
-				if ctx.Err() != nil {
-					errChan <- ctx.Err()
-				} else {
-					errChan <- err
-				}
-				return nil
+				return nil, err
 			}
 			if len(buf) == 0 {
 				continue
 			}
 			if len(buf) < flatbuffers.SizeUOffsetT {
-				errChan <- fmt.Errorf("FeatureDB invalid block size: %d", len(buf))
-				return nil
+				return nil, fmt.Errorf("FeatureDB invalid block size: %d", len(buf))
 			}
 
 			kkvRecordBlock := fdbserverfb.GetRootAsKKVRecordBlock(buf, 0)
@@ -1181,11 +1144,14 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 					}
 				}
 				dataBytes := kkv.ValueBytes()
-				if len(dataBytes) < 2 {
+				if len(dataBytes) == 0 {
 					if !withValue {
 						sequences = append(sequences, seq)
 					}
 					continue
+				}
+				if len(dataBytes) < 2 {
+					return nil, io.ErrUnexpectedEOF
 				}
 				dataCursor := utils.NewByteCursor(dataBytes)
 				// 读取版本号
@@ -1228,25 +1194,23 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 							SkipBaseTypeBytes(dataCursor, d.fieldTypeMap[field])
 						}
 					}
-					return properties, nil
+					return properties, dataCursor.Err
 				}
 
 				if protocalVersion == FeatureDB_Protocal_Version_F && ifNullFlagVersion == FeatureDB_IfNull_Flag_Version_1 {
 					readResult, err := readFeatureDBFunc_F_1()
 					if err != nil {
-						errChan <- err
-						return nil
+						return nil, err
 					}
 					seq.onlineBehaviourTableFieldsMap = readResult
 				} else {
-					errChan <- fmt.Errorf("unsupported protocal version: %d, ifNullFlagVersion: %d", protocalVersion, ifNullFlagVersion)
-					continue
+					return nil, fmt.Errorf("unsupported protocol version: %d, ifNullFlagVersion: %d", protocalVersion, ifNullFlagVersion)
 				}
 				sequences = append(sequences, seq)
 			}
 		}
 
-		return sequences
+		return sequences, nil
 	}
 
 	results := make(map[string]interface{})
@@ -1268,7 +1232,11 @@ func (d *FeatureViewFeatureDBDao) GetUserAggregatedSequenceFeatureWithContext(ct
 			// FeatureDB has processed the integration of online sequence features and offline sequence features
 			// Here we put the results into onlineSequences
 
-			onlineSequences := fetchDataFunc(seqEvent, maxLen, keys, seqConfigsBehaviorFields)
+			onlineSequences, err := fetchDataFunc(seqEvent, maxLen, keys, seqConfigsBehaviorFields)
+			if err != nil {
+				errChan <- err
+				return
+			}
 
 			for _, seqConfig := range seqConfigs {
 				var truncatedSequences []*sequenceInfo
@@ -1557,6 +1525,16 @@ func (d *FeatureViewFeatureDBDao) GetUserBehaviorFeatureWithContext(ctx context.
 	return results, nil
 }
 
+func featureDBResponseError(response *http.Response, operation string) error {
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err == nil && body.Message != "" {
+		return fmt.Errorf("FeatureDB %s returned HTTP %d: %s", operation, response.StatusCode, body.Message)
+	}
+	return fmt.Errorf("FeatureDB %s returned HTTP %d", operation, response.StatusCode)
+}
+
 // recoverReadPanic reports a panic from a read goroutine as an error.
 func recoverReadPanic(errChan chan error, caller string) {
 	r := recover()
@@ -1583,6 +1561,10 @@ func deserialize(r *bufio.Reader, headerBuf []byte) ([]byte, error) {
 
 	data := make([]byte, length)
 	_, err := io.ReadFull(r, data)
+	// Only EOF before the next header marks a clean end of stream.
+	if err == io.EOF {
+		return nil, io.ErrUnexpectedEOF
+	}
 	if err != nil {
 		return nil, err
 	}
